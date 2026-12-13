@@ -107,6 +107,14 @@ in
         User = "root";
         StateDirectory = "mobile-rc";
         StateDirectoryMode = "0700";
+        UMask = "0077";
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectClock = true;
+        LockPersonality = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
         ExecStart = "${mobileRcPkg}/bin/mobile-rc";
         Restart = "always";
         RestartSec = 3;

@@ -525,18 +525,51 @@ pub fn header_str(headers: &HeaderMap, name: &str) -> String {
         .to_string()
 }
 
+pub fn is_trusted_proxy(ip: IpAddr) -> bool {
+    let canonical = ip.to_canonical();
+    if canonical.is_loopback() {
+        return true;
+    }
+    if let Ok(raw) = std::env::var("MRC_TRUSTED_PROXIES") {
+        for entry in raw.split(',') {
+            if let Ok(trusted) = entry.trim().parse::<IpAddr>() {
+                if trusted.to_canonical() == canonical {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn is_https_request(peer: IpAddr, headers: &HeaderMap) -> bool {
+    if !is_trusted_proxy(peer) {
+        return false;
+    }
+    let xfp = header_str(headers, "x-forwarded-proto");
+    if let Some(first) = xfp.split(',').next().map(str::trim) {
+        if first.eq_ignore_ascii_case("https") {
+            return true;
+        }
+    }
+    let cf_vis = header_str(headers, "cf-visitor").to_ascii_lowercase();
+    cf_vis.contains("\"scheme\":\"https\"") || cf_vis.contains("\"scheme\": \"https\"")
+}
+
 pub fn client_ip(peer: IpAddr, headers: &HeaderMap) -> String {
     let canonical = peer.to_canonical();
     let peer_str = canonical.to_string();
-    if is_private_or_loopback(canonical) {
+    // Only trust forwarding headers from loopback (e.g. cloudflared) or explicit trusted proxies
+    // so LAN clients cannot rotate headers to bypass rate limits.
+    if is_trusted_proxy(canonical) {
         let cf_ip = header_str(headers, "cf-connecting-ip");
-        if !cf_ip.is_empty() {
-            return format!("{peer_str}|cf:{cf_ip}");
+        if let Ok(parsed) = cf_ip.parse::<IpAddr>() {
+            return format!("{peer_str}|cf:{}", parsed.to_canonical());
         }
         let xff = header_str(headers, "x-forwarded-for");
         if let Some(first) = xff.split(',').next().map(str::trim) {
-            if !first.is_empty() {
-                return format!("{peer_str}|xff:{first}");
+            if let Ok(parsed) = first.parse::<IpAddr>() {
+                return format!("{peer_str}|xff:{}", parsed.to_canonical());
             }
         }
     }
@@ -1035,6 +1068,19 @@ mod tests {
 
         assert!(is_private_or_loopback(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(!is_private_or_loopback(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+
+        // LAN client spoofing forwarding headers must stay pinned to its actual peer IP
+        let lan_peer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let mut spoof_hdrs = HeaderMap::new();
+        spoof_hdrs.insert("cf-connecting-ip", HeaderValue::from_static("1.2.3.4"));
+        spoof_hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(client_ip(lan_peer, &spoof_hdrs), "192.168.1.50");
+        assert!(!is_https_request(lan_peer, &spoof_hdrs));
+
+        // Loopback reverse proxy (e.g. cloudflared) forwards validated client IPs and HTTPS proto
+        let lo_peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert_eq!(client_ip(lo_peer, &spoof_hdrs), "127.0.0.1|cf:1.2.3.4");
+        assert!(is_https_request(lo_peer, &spoof_hdrs));
     }
 
     #[test]

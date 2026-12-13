@@ -1171,6 +1171,8 @@ def run_as_user(cmd, timeout=10, shell=False, input_text=None, background=False,
     if not IS_WINDOWS and hasattr(os, "geteuid") and os.geteuid() == 0 and uid != 0:
         kwargs["user"] = uid
         kwargs["group"] = gid
+        if sys.version_info >= (3, 9):
+            kwargs["extra_groups"] = []
 
     try:
         if background:
@@ -3368,11 +3370,21 @@ def _discovery_worker():
         return
 
     record_audit_event("INFO", f"LAN discovery UDP listener active on port {DISCOVERY_PORT}")
+    last_seen = {}
     while True:
         try:
             data, addr = sock.recvfrom(1024)
+            peer_ip = addr[0] if addr else ""
+            if not ControlHandler._is_private_or_loopback(peer_ip):
+                continue
             msg = data.decode("utf-8", errors="ignore").strip()
             if msg == "MOBILE_RC_DISCOVER" or '"discover"' in msg.lower():
+                now = time.monotonic()
+                if now - last_seen.get(peer_ip, 0.0) < 1.0:
+                    continue
+                if len(last_seen) >= 256:
+                    last_seen = {k: v for k, v in last_seen.items() if now - v < 10.0}
+                last_seen[peer_ip] = now
                 os_info = get_os_info()
                 reply = json.dumps({
                     "service": "mobile-rc",
@@ -5768,18 +5780,53 @@ initAuth();
 # === HTTP SERVER & SECURITY ===
 
 class ControlHandler(http.server.BaseHTTPRequestHandler):
+    # Guard against Slowloris / stalled sockets on the fallback HTTP server.
+    timeout = 15.0
+
     def log_message(self, fmt, *args):
         pass
 
+    @staticmethod
+    def _is_trusted_proxy(ip_str):
+        try:
+            addr = ipaddress.ip_address(str(ip_str or "").strip())
+        except ValueError:
+            return False
+        if addr.is_loopback:
+            return True
+        raw_trusted = os.environ.get("MRC_TRUSTED_PROXIES", "")
+        for entry in raw_trusted.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            try:
+                if ipaddress.ip_address(entry) == addr:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _is_https_request(self):
+        peer = self.client_address[0] if self.client_address else ""
+        if not self._is_trusted_proxy(peer):
+            return False
+        xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if xfp == "https":
+            return True
+        cf_vis = (self.headers.get("Cf-Visitor") or "").lower()
+        return '"scheme":"https"' in cf_vis or '"scheme": "https"' in cf_vis
+
     def _client_ip(self):
         peer = self.client_address[0] if self.client_address else "unknown"
-        if self._is_private_or_loopback(peer):
-            cf_ip = (self.headers.get("Cf-Connecting-Ip") or "").strip()
-            if cf_ip:
-                return f"{peer}|cf:{cf_ip}"
-            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-            if xff:
-                return f"{peer}|xff:{xff}"
+        if self._is_trusted_proxy(peer):
+            for hdr_name, prefix in (("Cf-Connecting-Ip", "cf"), ("X-Forwarded-For", "xff")):
+                raw_val = (self.headers.get(hdr_name) or "").split(",")[0].strip()
+                if raw_val:
+                    try:
+                        parsed = str(ipaddress.ip_address(raw_val))
+                        return f"{peer}|{prefix}:{parsed}"
+                    except ValueError:
+                        pass
         return peer
 
     @staticmethod
@@ -5819,6 +5866,10 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
                 if not self._is_private_or_loopback(hostname):
                     return True
         return False
+
+    def _build_session_cookie(self, token, max_age):
+        sec_attr = "; Secure" if self._is_https_request() else ""
+        return f"mrc_session={token}; HttpOnly; SameSite=Strict{sec_attr}; Path=/; Max-Age={max_age}"
 
     def _send_json(self, data, status=HTTPStatus.OK, extra_headers=None):
         body = json.dumps(data).encode("utf-8")
@@ -6408,10 +6459,7 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
                             "csrf": csrf_token,
                             "ip": ip,
                         }
-                    cookie_val = (
-                        f"mrc_session={session_token}; HttpOnly; SameSite=Strict; "
-                        f"Path=/; Max-Age={SESSION_TTL_SEC}"
-                    )
+                    cookie_val = self._build_session_cookie(session_token, SESSION_TTL_SEC)
                     self._send_json(
                         {"ok": True, "csrf_token": csrf_token},
                         HTTPStatus.OK,
@@ -6444,10 +6492,7 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
                             "expires": now + 45.0,
                             "ip": ip,
                         }
-                cookie_val = (
-                    f"mrc_session={session_token}; HttpOnly; SameSite=Strict; "
-                    f"Path=/; Max-Age={SESSION_TTL_SEC}"
-                )
+                cookie_val = self._build_session_cookie(session_token, SESSION_TTL_SEC)
                 resp_payload = {"ok": True, "csrf_token": csrf_token}
                 if handoff_out:
                     resp_payload["handoff_token"] = handoff_out
@@ -6493,7 +6538,7 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(
                 {"ok": True, "message": "Locked"},
                 HTTPStatus.OK,
-                extra_headers={"Set-Cookie": "mrc_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"},
+                extra_headers={"Set-Cookie": self._build_session_cookie("", 0)},
             )
             return
 
@@ -6823,7 +6868,7 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
                     ).start()
                 else:
                     run_first_available([
-                        ["notify-send", "-u", "critical", "Mobile-RC Message", msg],
+                        ["notify-send", "-u", "critical", "--", "Mobile-RC Message", msg],
                         ["hyprctl", "notify", "1", "3000", "rgb(38bdf8)", msg],
                     ])
                 self._send_json({"ok": True, "message": "Notification sent to PC screen!"})
@@ -7140,6 +7185,12 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND, "Endpoint not found")
 
 
+class _HardenedHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+
 def main():
     _ensure_config_dir()
     if get_pin_mode() == "static":
@@ -7150,7 +7201,7 @@ def main():
     record_audit_event("INFO", f"Mobile-RC server listening on 0.0.0.0:{PORT}")
     threading.Thread(target=_tunnel_watchdog, daemon=True).start()
     threading.Thread(target=_discovery_worker, daemon=True).start()
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), ControlHandler)
+    server = _HardenedHTTPServer(("0.0.0.0", PORT), ControlHandler)
     print(f"[Mobile-RC] Server running at http://0.0.0.0:{PORT}")
     try:
         server.serve_forever()

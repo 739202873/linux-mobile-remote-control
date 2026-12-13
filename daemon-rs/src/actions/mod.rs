@@ -512,6 +512,16 @@ pub fn spawn_terminal_with_command(cfg: &ConfigStore, cmd_str: &str) -> (bool, S
 
 pub fn capture_desktop_screenshot(cfg: &ConfigStore) -> Option<(Vec<u8>, &'static str)> {
     let tmpdir = std::env::temp_dir().join(format!("mrc_shot_{}", random_hex(6)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&tmpdir)
+            .ok()?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(&tmpdir).ok()?;
     let result = platform::capture_desktop_screenshot(cfg, &tmpdir);
     let _ = fs::remove_dir_all(&tmpdir);

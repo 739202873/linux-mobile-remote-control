@@ -496,8 +496,13 @@ pub fn exec_cmd_blocking(
                     libc::setsid();
                 }
                 if let Some((u, g)) = drop_to {
-                    let _ = libc::setgid(g);
-                    let _ = libc::setuid(u);
+                    // Clear root supplementary groups and abort spawn if dropping privileges fails.
+                    if libc::setgroups(0 as _, std::ptr::null()) != 0
+                        || libc::setgid(g) != 0
+                        || libc::setuid(u) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });

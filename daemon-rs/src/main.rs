@@ -13,10 +13,10 @@ use crate::actions::{
     win_dpms_off, win_lock_workstation, win_open_url, win_send_vk, TunnelManager,
 };
 use crate::auth::{
-    check_origin, client_ip, extract_cookie, header_str, is_loopback_request,
-    is_non_local_request, list_mobile_devices, load_control_access_script, register_mobile_device,
-    revoke_mobile_device, safe_filename, send_feedback_report, send_otp_email,
-    verify_mobile_device_token, AuthState, SessionRecord,
+    check_origin, client_ip, extract_cookie, header_str, is_https_request, is_loopback_request,
+    is_non_local_request, is_private_or_loopback, list_mobile_devices, load_control_access_script,
+    register_mobile_device, revoke_mobile_device, safe_filename, send_feedback_report,
+    send_otp_email, verify_mobile_device_token, AuthState, SessionRecord,
 };
 use crate::config::{
     ct_eq_str, is_allowed_email, normalize_email, random_6digit_code, unix_secs, ConfigStore,
@@ -104,6 +104,11 @@ async fn read_json_object(body: Body, max_bytes: usize) -> Result<Map<String, Va
         Value::Object(map) => Ok(map),
         _ => Err(json_err(StatusCode::BAD_REQUEST, "JSON payload must be an object")),
     }
+}
+
+fn build_session_cookie(sess_tok: &str, max_age: u64, secure: bool) -> String {
+    let sec_attr = if secure { "; Secure" } else { "" };
+    format!("mrc_session={sess_tok}; HttpOnly; SameSite=Strict{sec_attr}; Path=/; Max-Age={max_age}")
 }
 
 fn resolve_session(
@@ -832,6 +837,7 @@ async fn handle_login(
         );
     }
 
+    let is_https = is_https_request(peer, &headers);
     let handoff_in = data
         .get("handoff_token")
         .and_then(|v| v.as_str())
@@ -839,9 +845,10 @@ async fn handle_login(
         .trim();
     if !handoff_in.is_empty() {
         if let Some((sess_tok, csrf_tok)) = state.auth.redeem_handoff(&state.cfg, handoff_in, &ip) {
-            let cookie = format!(
-                "mrc_session={sess_tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-                state.cfg.settings.session_ttl_sec as u64
+            let cookie = build_session_cookie(
+                &sess_tok,
+                state.cfg.settings.session_ttl_sec as u64,
+                is_https,
             );
             return json_response(
                 StatusCode::OK,
@@ -874,9 +881,10 @@ async fn handle_login(
             state
                 .auth
                 .create_session(&state.cfg, &ip, true, want_handoff);
-        let cookie = format!(
-            "mrc_session={sess_tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-            state.cfg.settings.session_ttl_sec as u64
+        let cookie = build_session_cookie(
+            &sess_tok,
+            state.cfg.settings.session_ttl_sec as u64,
+            is_https,
         );
         let mut resp_obj = Map::new();
         resp_obj.insert("ok".into(), Value::Bool(true));
@@ -929,13 +937,11 @@ async fn handle_logout(
         return r;
     }
     state.auth.remove_session(&token);
+    let clear_cookie = build_session_cookie("", 0, is_https_request(addr.ip(), &headers));
     json_response(
         StatusCode::OK,
         json!({"ok": true, "message": "Locked"}),
-        &[(
-            "Set-Cookie",
-            "mrc_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-        )],
+        &[("Set-Cookie", &clear_cookie)],
     )
 }
 
@@ -1441,7 +1447,7 @@ async fn handle_action(
                     });
                 } else {
                     let cmds = vec![
-                        vec!["notify-send".into(), "-u".into(), "critical".into(), "Mobile-RC Message".into(), msg.clone()],
+                        vec!["notify-send".into(), "-u".into(), "critical".into(), "--".into(), "Mobile-RC Message".into(), msg.clone()],
                         vec!["hyprctl".into(), "notify".into(), "1".into(), "3000".into(), "rgb(38bdf8)".into(), msg],
                     ];
                     let _ = run_first_available(&state.cfg, &cmds, 8.0, None, false, false);
@@ -1942,11 +1948,26 @@ fn spawn_discovery_worker(state: AppState) {
             format!("LAN discovery UDP listener active on port {port}"),
         );
         let mut buf = [0u8; 1024];
+        let mut last_seen: HashMap<IpAddr, std::time::Instant> = HashMap::new();
         loop {
             match sock.recv_from(&mut buf).await {
                 Ok((len, peer)) => {
+                    let peer_ip = peer.ip().to_canonical();
+                    if !is_private_or_loopback(peer_ip) {
+                        continue;
+                    }
                     let msg = String::from_utf8_lossy(&buf[..len]).trim().to_string();
                     if msg == "MOBILE_RC_DISCOVER" || msg.to_ascii_lowercase().contains("\"discover\"") {
+                        let now = std::time::Instant::now();
+                        if let Some(&prev) = last_seen.get(&peer_ip) {
+                            if now.duration_since(prev) < std::time::Duration::from_secs(1) {
+                                continue;
+                            }
+                        }
+                        if last_seen.len() >= 256 {
+                            last_seen.retain(|_, &mut t| now.duration_since(t) < std::time::Duration::from_secs(10));
+                        }
+                        last_seen.insert(peer_ip, now);
                         let st = state.clone();
                         let reply = run_blocking(move || {
                             let os_info = st.tel.get_os_info(&st.cfg);

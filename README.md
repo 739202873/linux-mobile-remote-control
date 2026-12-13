@@ -2,7 +2,7 @@
 
 > [!NOTE]
 > **Project Status: Under Active Development**
-> Core monitoring, Bento Grid responsive UI, live screen preview, multi-boot switching, process/service manager, paired device management, remote touchpad, Windows 10/11 host support, OTP authentication, and the Pure Rust daemon (`daemon-rs/`, `axum` + `tokio`) with **Hybrid Runtime (`MRC_RUNTIME=auto`)** are live. Native mobile apps (`mobile-app/`) remain under active development.
+> Core monitoring, Bento Grid responsive UI, live screen preview, multi-boot switching, process/service manager, paired device management, remote touchpad, Windows 10/11 host support, OTP authentication, and the Pure Rust daemon (`daemon-rs/`, `axum` + `tokio`) with **Hybrid Runtime (`MRC_RUNTIME=auto`)** are live.
 
 A lightweight Web Dashboard & remote control daemon (native **Rust `axum` + `tokio`** binary with automatic **Python 3 Standard Library** fallback via Hybrid Metode C) to monitor hardware health (with real-time sparklines), manage processes and system services, inspect logs/OS inventory, preview live desktop screens, and control Linux Desktop PCs, Laptops, Workstations, and **Windows 10/11** machines directly from your smartphone (locally or over the internet).
 

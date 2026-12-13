@@ -511,6 +511,14 @@ Environment="MRC_USER=${target_user}"
 ExecStart=${runtime_cmd}
 Restart=always
 RestartSec=3
+UMask=0077
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
